@@ -18,7 +18,13 @@ Function  : Statistics application.
             PROJECT,[description text]
             
             Data records
-            [label text], [9999.99]
+            [label text],[numeric value]
+            One PROJECT header and at least one observation per file.
+            Commas and quotes in text fields use CSV quoting; embedded line breaks
+            are not supported. PROJECT is a reserved label prefix (Oracle import).
+            Numbers use a decimal point and no thousands separators.
+            Oracle raw-data export does not escape all text fields; exchange with
+            Oracle is safest using simple labels/descriptions without commas or quotes.
             
             e.g.
             PROJECT,This is the project description
@@ -47,6 +53,9 @@ Version   Log/Ref   Date        Author        Description
                                               Provide a command line option: if csv file specified auto load data.
 1.01                03/06/2026  IAB           Create function to display menu header and centre title text.
 1.02                04/06/2026  IAB           Improve appearance of box.
+1.03                29/11/2026  IAB           Validate single-project CSV before replacing data;
+                                              handle quoted fields, preserve double precision,
+                                              reject invalid numbers and handle single observations.
 */
 
 #include <iostream>
@@ -58,6 +67,10 @@ Version   Log/Ref   Date        Author        Description
 #include <cstdlib>   // EXIT_SUCCESS / EXIT_FAILURE
 #include <cmath>
 #include <stdexcept>
+#include <iomanip>
+#include <locale>
+#include <utility>
+#include <cctype>
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -77,87 +90,155 @@ std::ifstream file_open(std::string &filename) {
   return file;
 }
 
-// Load data from CSV file
+// Trim whitespace from an unquoted field or a terminal response.
+std::string trim(const std::string& text) {
+  const auto start = text.find_first_not_of(" \t\r\n");
+  if (start == std::string::npos) return "";
+  return text.substr(start, text.find_last_not_of(" \t\r\n") - start + 1);
+}
+
+// Oracle identifies PROJECT headers by their first seven characters.
+bool project_prefix(const std::string& text) {
+  if (text.size() < 7) return false;
+  std::string prefix = text.substr(0, 7);
+  for (char& c : prefix) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+  return prefix == "PROJECT";
+}
+
+// Parse one CSV record. Support quoted fields and doubled quotes, not multiline fields.
+bool parse_csv_record(const std::string& line, std::vector<std::string>& fields) {
+  fields.clear();
+  size_t i = 0;
+  while (true) {
+    std::string field;
+    // Permit whitespace outside quotes, as with unquoted input.
+    while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) ++i;
+    if (i < line.size() && line[i] == '"') {
+      ++i;
+      bool closed = false;
+      while (i < line.size()) {
+        char c = line[i++];
+        if (c == '"') {
+          if (i < line.size() && line[i] == '"') { field += '"'; ++i; }
+          else { closed = true; break; }
+        } else if (c == '\r' || c == '\n') return false;
+        else field += c;
+      }
+      if (!closed) return false;
+      while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) ++i;
+      if (i < line.size() && line[i] != ',') return false;
+    } else {
+      while (i < line.size() && line[i] != ',') {
+        if (line[i] == '"' || line[i] == '\r' || line[i] == '\n') return false;
+        field += line[i++];
+      }
+      field = trim(field);
+    }
+    fields.push_back(field);
+    if (i == line.size()) return true;
+    ++i; // delimiter; a trailing comma creates an empty field
+  }
+}
+
+// Require a complete finite decimal number, independent of the system locale.
+bool parse_number(const std::string& text, double& value) {
+  const std::string field = trim(text);
+  std::istringstream input(field);
+  input.imbue(std::locale::classic());
+  double result;
+  if (!(input >> std::noskipws >> result) || !input.eof() || !std::isfinite(result)) return false;
+  // Reject nonzero values that underflow to zero during conversion.
+  if (result == 0.0 && field.substr(0, field.find_first_of("eE")).find_first_of("123456789") != std::string::npos)
+    return false;
+  value = result;
+  return true;
+}
+
+// Escape text only where required, retaining the simple Oracle CSV layout.
+std::string csv_field(const std::string& text) {
+  if (text.find_first_of(",\"") == std::string::npos && text == trim(text)) return text;
+  std::string field = "\"";
+  for (char c : text) {
+    if (c == '"') field += '"';
+    field += c;
+  }
+  return field + '"';
+}
+
+// Load data from CSV file. Do not replace existing data until validation succeeds.
 bool load_data(std::string &filename, ProjectData& pd) {
-  std::ifstream file;                         // file pointer
-  std::string line;                           // Record read from CSV file
-  
-  // Initialize project data structure
-  pd.description="Project loaded from file. No description found.";
-  pd.stats_label.clear();
-  pd.stats_data.clear();
-  
-  // Open file
-  file=file_open(filename);
+  std::ifstream file = file_open(filename);
   if (!file) {
     std::cerr << "Error: could not open file '" << filename << "'\n";
     return false;
   }
-  // Load CSV data
+  ProjectData loaded;
+  std::string line;
+  size_t line_no = 0;
+  bool header_seen = false;
+  auto invalid = [&](const std::string& message) {
+    std::cerr << "Error in '" << filename << "', line " << line_no << ": " << message << '\n';
+    return false;
+  };
   while (std::getline(file, line)) {
-    if (line.empty()) continue;
-    std::istringstream row(line);
+    ++line_no;
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line_no == 1 && line.compare(0, 3, "\xEF\xBB\xBF") == 0) line.erase(0, 3);
+    if (trim(line).empty()) continue;
     std::vector<std::string> fields;
-    std::string field;
-    
-    // split by comma
-    while (std::getline(row, field, ',')) {
-      // trim simple whitespace (optional)
-      size_t start = field.find_first_not_of(" \t\r\n");
-      size_t end   = field.find_last_not_of(" \t\r\n");
-      if (start == std::string::npos) field = "";
-      else field = field.substr(start, end - start + 1);
-
-      fields.push_back(field);
-    }
-    
-    if (fields[0]=="PROJECT") {
-      // Header row. Load description from second field.
-      pd.description=fields[1];
+    if (!parse_csv_record(line, fields) || fields.size() != 2)
+      return invalid("Expected exactly two valid CSV fields.");
+    if (project_prefix(fields[0])) {
+      if (fields[0].size() != 7) return invalid("PROJECT is a reserved label prefix.");
+      if (header_seen) return invalid("Only one PROJECT header is supported.");
+      if (trim(fields[1]).empty()) return invalid("Project description is required.");
+      loaded.description = fields[1];
+      header_seen = true;
     } else {
-      // Data row. load data values from second field.
-      if (fields.size() > 1) {
-        pd.stats_label.push_back(fields[0]);    // Store data label in vector
-        try {
-            double val = std::stod(fields[1]);  // convert string to double
-            pd.stats_data.push_back(val);       // Store data value in vector
-        } catch (const std::invalid_argument&) {
-            std::cerr << "Warning: non-numeric value '" << fields[1] << "' in line: " << line << '\n';
-        } catch (const std::out_of_range&) {
-            std::cerr << "Warning: numeric value out of range in line: " << line << '\n';
-        }
-      } else {
-          std::cerr << "Warning: not enough fields in line: " << line << '\n';
-      }
+      if (!header_seen) return invalid("Expected PROJECT header before data.");
+      double value;
+      if (!parse_number(fields[1], value)) return invalid("Invalid numeric value.");
+      loaded.stats_label.push_back(fields[0]);
+      loaded.stats_data.push_back(value);
     }
   }
-
-  if (file.bad()) {
-      std::cerr << "I/O error while reading.\n";
-      return false;
-  }
-  
-  file.close();   // Close file
+  if (file.bad() || !file.eof()) return invalid("I/O error while reading.");
+  if (!header_seen || loaded.stats_data.empty()) return invalid("A project and at least one observation are required.");
+  pd = std::move(loaded);
   return true;
 }
 
-// Save data to CSV file
-void save_data(const std::string& filename, const ProjectData& pd) {
-  std::ofstream outfile(filename);
-  
-  if (!outfile.is_open()) {
-    std::cerr << "Could not open file: " + filename;
-  } else {
-  
-    // Write description
-    outfile << "PROJECT," << pd.description << std::endl;
-  
-    // Write stats_data
-    for (size_t i = 0; i < pd.stats_data.size(); ++i) {
-      outfile << pd.stats_label[i] << "," << pd.stats_data[i] << std::endl;
-    }
-  outfile.close();
+// Save data to CSV file, preserving the precision of a double.
+bool save_data(const std::string& filename, const ProjectData& pd) {
+  if (trim(pd.description).empty() || pd.description.find_first_of("\r\n") != std::string::npos ||
+      pd.stats_data.empty() || pd.stats_label.size() != pd.stats_data.size()) {
+    std::cerr << "Error: invalid project data.\n";
+    return false;
   }
+  for (size_t i = 0; i < pd.stats_data.size(); ++i) {
+    if (!std::isfinite(pd.stats_data[i]) || project_prefix(trim(pd.stats_label[i])) ||
+        pd.stats_label[i].find_first_of("\r\n") != std::string::npos) {
+      std::cerr << "Error: invalid observation " << i+1 << ".\n";
+      return false;
+    }
+  }
+  std::ofstream outfile(filename);
+  if (!outfile) {
+    std::cerr << "Could not open file: " << filename << '\n';
+    return false;
+  }
+  outfile.imbue(std::locale::classic());
+  outfile << std::setprecision(std::numeric_limits<double>::max_digits10);
+  outfile << "PROJECT," << csv_field(pd.description) << '\n';
+  for (size_t i = 0; i < pd.stats_data.size(); ++i) {
+    outfile << csv_field(pd.stats_label[i]) << "," << pd.stats_data[i] << '\n';
+  }
+  outfile.close();
+  if (!outfile) {
+    std::cerr << "Error writing file: " << filename << '\n';
+    return false;
+  }
+  return true;
 }
 
 // Clear terminal screen
@@ -181,117 +262,76 @@ void clear_screen() {
 
 // Prompt for a string, provide prompt text. Trim whitespace from response.
 std::string prompt_string_trim(const std::string& prompt) {
-    std::string response;
-    std::cout << prompt << std::flush;
-    std::cin.ignore(std::numeric_limits<std::streamsize>::max(), '\n'); 
-    if (!std::getline(std::cin, response)) {
-      std::cerr << "Error reading input or EOF reached\n";
-      return std::string(); // return empty on EOF/error
-    }
-    // optional trim of leading/trailing whitespace
-    const auto start = response.find_first_not_of(" \t\r\n");
-    if (start == std::string::npos) return std::string();
-    const auto end = response.find_last_not_of(" \t\r\n");
-    return response.substr(start, end - start + 1);
+  std::string response;
+  std::cout << prompt << std::flush;
+  if (!std::getline(std::cin, response)) return "";
+  return trim(response);
 }
 
 // Prompt for filename
 std::string prompt_filename(const std::string& prompt = "\nEnter filename: ") {
-    std::string filename;
-    std::cout << prompt << std::flush;            // ensure prompt is shown
-    if (!std::getline(std::cin, filename)) return std::string(); // return empty on EOF/error
-    // optional trim of leading/trailing whitespace
-    const auto start = filename.find_first_not_of(" \t\r\n");
-    if (start == std::string::npos) return std::string();
-    const auto end = filename.find_last_not_of(" \t\r\n");
-    return filename.substr(start, end - start + 1);
+  return prompt_string_trim(prompt);
 }
 
-// Prompt user to enter an option within specified range of numbers, return number
+// Prompt for an integer in range; return a value below the minimum on EOF.
 int prompt_range(const std::string &p_prompt, int p_min, int p_max) {
-  int value;
-  std::cout << p_prompt << " (Enter a number between " << p_min << " and " << p_max << ") : ";
-  while (!(std::cin >> value && (value >= p_min && value <= p_max))) {   // handle bad input   
-    std::cout << "Error: You must enter a number between " << p_min << " and " << p_max << " : "; 
-    std::cin.clear();
-    std::cin.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
-  } 
-  return value;
+  while (true) {
+    std::cout << p_prompt << " (Enter a number between " << p_min << " and " << p_max << ") : ";
+    std::string response;
+    if (!std::getline(std::cin, response)) return p_min - 1;
+    std::istringstream input(trim(response));
+    int value;
+    if (input >> value && input.eof() && value >= p_min && value <= p_max) return value;
+    std::cout << "Error: invalid selection.\n";
+  }
 }
 
 // After menu option processed ask user to press enter to return to the menu
 void prompt_continue() {
-  char response;
-  
-  std::cout << "\nPress enter to continue to the menu: ";
-  std::cin.get(response);
-  if (response == '\n')            // if previous input left a newline, read a real char
-    std::cin.get(response);
+  prompt_string_trim("\nPress enter to continue to the menu: ");
 }
 
 // Confirm user is sure they want to quit and lose unsaved data
 bool prompt_confirm_quit(const ProjectData& pd) {
-  const std::size_t n = pd.stats_data.size();
-  bool quit=false;
-  char response;
-  
-  if (!n==0) {
-    // Data exists so prompt user to confirm quit
-    std::cout << "\a"; // beep
-    std::cout << "\nARE YOU SURE YOU WANT TO QUIT? ANY UNSAVED DATA WILL BE LOST!" << std::endl << std::endl;
-    std::cout << "\nEnter Q to quit and lose unsaved data, or any other key to return to the menu: ";
-    std::cin.get(response);
-    if (response == '\n')            // if previous input left a newline, read a real char
-      std::cin.get(response);
-    if (response=='Q' || response == 'q') quit=true; 
-  } else {
-    // No data so do not prompt for confirmation to quit
-    quit=true;
-  }
-  return quit;
+  if (pd.stats_data.empty()) return true;
+  std::cout << "\a\nARE YOU SURE YOU WANT TO QUIT? ANY UNSAVED DATA WILL BE LOST!\n";
+  std::string response = prompt_string_trim("Enter Q to quit, or any other key to return to the menu: ");
+  return response == "Q" || response == "q" || std::cin.eof();
 }
 
-// Warn user existing data will be cleared, and ask if they want to continue
+// Warn user existing data will be replaced if the operation succeeds.
 bool warn_clear_data(ProjectData& pd) {
-  const std::size_t n = pd.stats_data.size();   // number of entries in stats_data
-  char response;
-  bool clear_data=false;
-  
-  if (n>0) {
-    std::cout << "\a\nWARNING! Existing [" << n << "] data values will be cleared if you continue." << std::endl;
-    std::cout << "\nEnter Y to continue and lose existing data, or N to keep data and return to the menu :";
-    std::cin.get(response);
-    if (response == '\n')            // if previous input left a newline, read a real char
-      std::cin.get(response);
-    if (response=='Y' || response == 'y') clear_data=true;
-  } else {
-    clear_data=true;    // no data to lose
-  }
-  return clear_data;
+  if (pd.stats_data.empty()) return true;
+  std::cout << "\a\nWARNING! Existing [" << pd.stats_data.size() << "] data values will be replaced if you continue.\n";
+  std::string response = prompt_string_trim("Enter Y to continue, or N to keep data and return to the menu: ");
+  return response == "Y" || response == "y";
 }
 
-// Prompt user to enter stats data
-void get_data(ProjectData& pd, int p_count) { 
-  double val;
-  std::string label;
-  
-  // Initialize project data structure
-  pd.stats_label.clear(); // data labels
-  pd.stats_data.clear();  // data values
+// Prompt user to enter stats data into a temporary project.
+bool get_data(ProjectData& pd, int p_count) {
+  pd.stats_label.clear();
+  pd.stats_data.clear();
   pd.stats_data.reserve(p_count);
-
   for (int i = 0; i < p_count; ++i) {
-    std::cout << "\nData [" << (i+1) << "]: " << std::endl;
-    label=prompt_string_trim("Label: ");
-    pd.stats_label.push_back(label);      // store label
+    std::cout << "\nData [" << i+1 << "]: " << std::endl;
+    std::string label;
     while (true) {
-      std::cout << "Value: ";
-      if (std::cin >> val) { pd.stats_data.push_back(val); break; }   // store data
-      std::cout << "Invalid number, try again.\n";
-      std::cin.clear();
-      std::cin.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
+      label = prompt_string_trim("Label: ");
+      if (!std::cin) return false;
+      if (!project_prefix(label)) break;
+      std::cout << "PROJECT is a reserved label prefix. Try again.\n";
     }
+    double value;
+    while (true) {
+      std::string response = prompt_string_trim("Value: ");
+      if (!std::cin) return false;
+      if (parse_number(response, value)) break;
+      std::cout << "Invalid number, try again.\n";
+    }
+    pd.stats_label.push_back(label);
+    pd.stats_data.push_back(value);
   }
+  return true;
 }
 
 // Display stats data entered by user
@@ -354,7 +394,7 @@ std::string centre_text(const char border_char, const char pad_char, const int w
 std::string set_display_text(const std::string& text, const int width){
   std::string display_text;
   
-  if (text.size()>width-2) {
+  if (text.size()>static_cast<size_t>(width-2)) {
     display_text="?";       // display error indication as text does not fit in box
   } else {
     display_text=text;      // text to display in box
@@ -403,25 +443,15 @@ void display_menu(ProjectData& pd) {
 }
 
 void action_one(ProjectData& pd) {
-  const int min=2, max=30;                   // determines how many data values may be entered
-  int count_values=0;                        // number of values user chose to enter
-  char response;
-  bool ok_to_enter_data=true;                // Confirm with user before wiping data to enter new data
-
+  const int min=1, max=30;
   display_header(pd,g_screen_title,"ENTER DATA");
-  
-  // Check if there is existing data. 
-  ok_to_enter_data=warn_clear_data(pd);
-  if (ok_to_enter_data) {
-    // No existing data, or user confirmed they want to enter new data
-    pd.description=prompt_string_trim("\nEnter a name for your project: ");
-    if(pd.description.empty())
-      pd.description="Unnamed Statistics Project";
-    count_values=prompt_range(std::string("How many values do you want to enter?"),min,max);
-    get_data(pd, count_values); //Prompt  user to enter data values
-  } else {
-    std::cout << "\nYour existing data has been kept in memory." << std::endl;
-  }
+  if (!warn_clear_data(pd)) return;
+  ProjectData entered;
+  entered.description=prompt_string_trim("\nEnter a name for your project: ");
+  if (!std::cin) return;
+  if (entered.description.empty()) entered.description="Unnamed Statistics Project";
+  int count_values=prompt_range("How many values do you want to enter?",min,max);
+  if (count_values >= min && get_data(entered, count_values)) pd = std::move(entered);
 }
 
 void action_two(const ProjectData& pd) {
@@ -438,10 +468,10 @@ void action_three(const ProjectData& pd) {
     std::cout << "There is nothing to save. Please enter or load some data." << std::endl;
   } else {
     std::cout << "There are [" << n << "] values in your project." << std::endl;
-    std::cin.ignore(std::numeric_limits<std::streamsize>::max(), '\n'); 
+
     filename=prompt_filename();
-    std::cout << "Saving data to file: " << filename << std::endl;
-    save_data(filename, pd);
+    if (!filename.empty() && save_data(filename, pd))
+      std::cout << "Data saved to file: " << filename << std::endl;
   }
 }
 
@@ -467,10 +497,10 @@ void action_four(ProjectData& pd) {
   
   if (n>0) {
     // Warn user existing data will be cleared
-    std::cout << "\nExisting data will be cleared." << std::endl;
+    std::cout << "\nExisting data will be replaced only if the load succeeds." << std::endl;
   }
   
-  std::cin.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
+
   filename=prompt_filename();
   if (filename.empty()) {
     std::cout << "\nNo filename entered." << std::endl;
@@ -480,7 +510,7 @@ void action_four(ProjectData& pd) {
   if (load_data(filename, pd)) {
     std::cout << "\nData loaded." << std::endl;
   } else {
-    std::cerr << "\nError, no data loaded." << std::endl;
+    std::cerr << "\nError, no data loaded. Existing data retained." << std::endl;
   }
 }
 
@@ -493,8 +523,12 @@ void action_five(ProjectData& pd) {
   // Check if there are any values for the calculation
   if (n) {
     std::cout << "\n\nCount of values = " << n << std::endl;
-    standard_deviation=stddev(pd);
-    std::cout << "\n\nStandard Deviation (Sample) = " << standard_deviation << std::endl;
+    if (n >= 2) {
+      standard_deviation=stddev(pd);
+      std::cout << "\n\nStandard Deviation (Sample) = " << standard_deviation << std::endl;
+    } else {
+      std::cout << "\n\nStandard Deviation (Sample) = undefined (requires two observations)" << std::endl;
+    }
     mean_value=mean(pd);
     std::cout << "\n\nMean = " << mean_value << std::endl <<std::endl;
   } else {
@@ -513,8 +547,9 @@ void action_six(const ProjectData& pd) {
   if (n) {
     // Write results to a text file
     
-    std::cin.ignore(std::numeric_limits<std::streamsize>::max(), '\n'); 
+
     filename=prompt_filename();
+    if (filename.empty()) return;
     std::ofstream outfile(filename);
     if (!outfile.is_open()) {
       std::cerr << "Could not open file: " + filename;
@@ -533,13 +568,18 @@ void action_six(const ProjectData& pd) {
       // Write statistics results
       outfile << "\nResults:" << std::endl;
       outfile << "Count of values = " << n << std::endl;
-      standard_deviation=stddev(pd);
-      outfile << "Standard Deviation (Sample) = " << standard_deviation << std::endl;
+      if (n >= 2) {
+        standard_deviation=stddev(pd);
+        outfile << "Standard Deviation (Sample) = " << standard_deviation << std::endl;
+      } else {
+        outfile << "Standard Deviation (Sample) = undefined (requires two observations)" << std::endl;
+      }
       mean_value=mean(pd);
       outfile << "Mean = " << mean_value << std::endl <<std::endl;
       outfile.close(); 
     
-      std::cout << "\nYour results were printed to file: " << filename << std::endl;
+      if (outfile) std::cout << "\nYour results were printed to file: " << filename << std::endl;
+      else std::cerr << "Error writing file: " << filename << '\n';
     }
   } else {
     std::cout << "Please enter or load some data for the calculations!" << std::endl;
@@ -599,7 +639,6 @@ int main(int argc, char* argv[]) {
   const int min=1, max=99;
   std::vector<std::string> args(argv, argv + argc);   // easy to use: args as vector<string>
   bool exit_menu=false;
-  bool data_loaded=false;
   int option;
 
   // Create the struct and initialize
@@ -616,11 +655,12 @@ int main(int argc, char* argv[]) {
   }
 
   // If filename provided as argument, load data
-  if (argc > 1) data_loaded=load_data(args[1], pd);
+  if (argc > 1 && !load_data(args[1], pd)) return EXIT_FAILURE;
   
   do {
     display_menu(pd);
     option=prompt_range(std::string("\nPlease select an option."),min,max);
+    if (option < min) break; // EOF
     exit_menu=process_option(option, pd);
   } while (!exit_menu);
 
