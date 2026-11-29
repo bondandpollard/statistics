@@ -9,29 +9,57 @@ Function  : Statistics application.
             Load data from a CSV file.
             Enter data.
             Calculate statistics: Standard Deviation and Mean.
-            Save data as CSV file in format compatible with Oracle appsdemo stats app.
+            Save original observations as a raw-data CSV file (option 3).
+            Load raw-data CSV files (option 4) or supply a filename on startup.
+            Print observations and calculated statistics as a text report (option 6).
 
-            
-            CSV File (input/output)
-            ================
+            Raw-data CSV file (input/output; Oracle APPSDEMO interchange)
+            ===========================================================
             Header record:
             PROJECT,[description text]
-            
-            Data records
+
+            Data records:
             [label text],[numeric value]
             One PROJECT header and at least one observation per file.
-            Commas and quotes in text fields use CSV quoting; embedded line breaks
-            are not supported. PROJECT is a reserved label prefix (Oracle import).
-            Numbers use a decimal point and no thousands separators.
-            Oracle raw-data export does not escape all text fields; exchange with
-            Oracle is safest using simple labels/descriptions without commas or quotes.
-            
+            PROJECT is a reserved label prefix (case-insensitive; Oracle import).
+            Numbers must be finite, with a decimal point and no thousands
+            separators. SAVE Data writes sufficient digits to round-trip a double.
+            Commas and quotes in text fields use CSV quoting in C++; embedded
+            line breaks are not supported. Oracle raw-data export does not escape
+            all text fields. For exchange use simple labels/descriptions without
+            commas, quotes, line breaks or significant surrounding whitespace.
+            Use compatible Oracle field lengths, numeric ranges and import locale.
+            Oracle NUMBER and C++ double have different numeric precision.
+
             e.g.
             PROJECT,This is the project description
             Tom,23.45
             Dick,36.09
             Harry,42.01
-            
+
+            Oracle APPSDEMO data exchange
+            ============================
+            Oracle to C++: EXPORT.PROJECT_STATS_DATA writes original observations
+            to stats_data_[ProjectID]_YYYYMMDD_HH24MISS.csv in DATA_HOME/data_out.
+            Load that raw-data file using option 4 or the command line.
+            C++ to Oracle: SAVE Data (option 3), copy the raw-data CSV to
+            DATA_HOME/received with a new filename and run APP_HOME/com/import_stats.bat.
+            Oracle creates a new project. Oracle can import multiple projects per
+            file, but this C++ application supports one project per file.
+
+            Reports (output only; NOT valid raw-data input files)
+            ===================================================
+            Oracle EXPORT.PROJECT_STATS and EXPORT.STATS_EXPORT create statistics
+            report CSV files (stats_[ProjectID or name]_YYYYMMDD_HH24MISS.csv).
+            They contain a frequency table and calculated statistics for Excel,
+            not the labelled original observations for data interchange.
+            C++ Print Results (option 6) writes a formatted text report (.txt),
+            not a CSV report. It contains observations, count, mean and sample
+            standard deviation, displayed at the default stream precision.
+            Only SAVE Data and EXPORT.PROJECT_STATS_DATA produce interchange files.
+
+            See README.md for the interface and integration acceptance test.
+
             TO DO:
             Windows GUI version.
             Android Mobile version.
@@ -54,8 +82,10 @@ Version   Log/Ref   Date        Author        Description
 1.01                03/06/2026  IAB           Create function to display menu header and centre title text.
 1.02                04/06/2026  IAB           Improve appearance of box.
 1.03                29/11/2026  IAB           Validate single-project CSV before replacing data;
-                                              handle quoted fields, preserve double precision,
-                                              reject invalid numbers and handle single observations.
+                                             handle quoted fields, preserve double precision,
+                                             reject invalid numbers and handle single observations.
+1.04                29/11/2026  IAB           Clarify raw-data interchange and report formats.
+                                             Documentation only; no executable code changes.
 */
 
 #include <iostream>
@@ -165,7 +195,8 @@ std::string csv_field(const std::string& text) {
   return field + '"';
 }
 
-// Load data from CSV file. Do not replace existing data until validation succeeds.
+// Load a single-project raw-data CSV (not a statistics report).
+// Do not replace existing data until validation succeeds.
 bool load_data(std::string &filename, ProjectData& pd) {
   std::ifstream file = file_open(filename);
   if (!file) {
@@ -208,7 +239,8 @@ bool load_data(std::string &filename, ProjectData& pd) {
   return true;
 }
 
-// Save data to CSV file, preserving the precision of a double.
+// Save original observations in raw-data CSV format for C++/Oracle interchange.
+// Preserve the precision of a double; do not include calculated statistics.
 bool save_data(const std::string& filename, const ProjectData& pd) {
   if (trim(pd.description).empty() || pd.description.find_first_of("\r\n") != std::string::npos ||
       pd.stats_data.empty() || pd.stats_label.size() != pd.stats_data.size()) {
@@ -536,6 +568,7 @@ void action_five(ProjectData& pd) {
   }
 }
 
+// Print a human-readable text report, not a raw-data CSV interchange file.
 void action_six(const ProjectData& pd) {
   const std::size_t n = pd.stats_data.size();   // number of entries in stats_data
   double standard_deviation, mean_value;
